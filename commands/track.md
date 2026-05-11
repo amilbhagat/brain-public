@@ -202,7 +202,11 @@ Use AskUserQuestion (single-select):
 
 1. Read `$BRAIN/wiki/projects/<slug>/matcher.yml`. Get `jira.epics` (list).
 2. Determine default JIRA project: extract the prefix from the first epic key (e.g., `PROJ` from `PROJ-189`). If `epics` is empty, fall back to `jira.default_project_key` from `brain.config.yaml`; if that's also empty, prompt the user.
-3. If multiple epics in the list, ask which one to attach to. Default to the first. Offer "no epic" as a choice.
+3. **Pick the epic anchor (always optional).** Ask via AskUserQuestion (single-select):
+   - Question: `Attach this ticket to a JIRA epic?`
+   - Options: one entry per epic in `jira.epics` (recommended default = first epic), plus a final `No epic — track standalone` option.
+   - If `jira.epics` is empty, skip this prompt and set `epic_key = null` (no epic to offer).
+   - Rationale: small fixes don't always belong under the project's workstream epic. The user gets a clean opt-out every time, even when the project has exactly one epic.
 4. Use `jira.cloud_id` from `brain.config.yaml` (no per-run discovery needed).
 5. Confirm via AskUserQuestion (single-select). Show the preview in your message body, then ask:
    - Question: `Create this ticket?`
@@ -218,8 +222,23 @@ Use AskUserQuestion (single-select):
        Epic:     <epic key>  (or "no epic")
        Assignee: me
      ```
-6. Call `mcp__claude_ai_Atlassian__createJiraIssue` with the resolved fields. Default `issuetype: Task` unless the description clearly indicates a bug (`fix`, `bug`, `broken`, `error`, `issue`) — in which case use `Bug`.
-7. Capture the new ticket key.
+6. **Build the JIRA `description` body** by appending a brain-tracked footer to the user's description so the JIRA ticket itself anchors back to the session:
+
+   ```
+   <user's description / synthesis>
+
+   ---
+   Tracked via /brain:track on YYYY-MM-DD
+   Project: <project_slug>
+   Claude Code session: <SESSION_ID or "none">
+   Resume: claude --resume <SESSION_ID>          (omit this line if SESSION_ID is null)
+   Session log: <STUB_PATH from Step 5>          (omit if STUB_PATH is null)
+   ```
+
+   The footer is written **once** at ticket creation. It's plain text — no JIRA wiki markup — so it renders cleanly across the JIRA UI, Slack previews, and the MCP. Anyone opening the ticket in JIRA can now see which session started it without needing the brain.
+
+7. Call `mcp__claude_ai_Atlassian__createJiraIssue` with the resolved fields, passing the description body built in step 6. Default `issuetype: Task` unless the description clearly indicates a bug (`fix`, `bug`, `broken`, `error`, `issue`) — in which case use `Bug`.
+8. Capture the new ticket key.
 
 #### (l) Link existing
 
@@ -251,6 +270,10 @@ If `SESSION_ID` is empty (Claude Code may have stored it elsewhere, or the cwd d
 
 ### Step 5: Persist (with ticket)
 
+Compute the stub path that Step 6c will write to (so it can be referenced from this step's `session_log` field):
+- If `project_slug` is set: `STUB_PATH = wiki/projects/<project_slug>/sessions/YYYY-MM-DD-HHMM-<topic-slug>.md` (relative to `$BRAIN`). `<topic-slug>` is 2–4 words from the description, lowercase-hyphenated; fall back to `tracked-session`.
+- If `project_slug` is null: `STUB_PATH = null`.
+
 If a ticket key exists (created or linked), write `$BRAIN/raw/jira/YYYY-MM-DD-<KEY>.md`:
 
 ```markdown
@@ -262,6 +285,7 @@ status: <ticket status>
 parent_epic: <epic key or null>
 created_via: /brain:track
 claude_session_id: <SESSION_ID or null>
+session_log: <STUB_PATH or null>
 ingested: YYYY-MM-DD
 url: <ticket URL>
 ---
@@ -271,6 +295,7 @@ url: <ticket URL>
 
 ## Tracked
 Created or linked via /brain:track on YYYY-MM-DD HH:MM.
+Session log: <STUB_PATH or "—">
 ```
 
 ### Step 6: Persist (no ticket)
@@ -286,6 +311,7 @@ projects: [<slug>] or []
 status: unprocessed
 created_via: /brain:track
 claude_session_id: <SESSION_ID or null>
+session_log: <STUB_PATH or null>
 ---
 
 # <title — first sentence ≤60 chars>
@@ -294,6 +320,61 @@ claude_session_id: <SESSION_ID or null>
 ```
 
 Slug rule: 2–4 words from description, lowercase, hyphenated. Fall back to `tracked-note` if too short.
+
+### Step 6c: Seed or update the session log stub (only if project_slug is set)
+
+The stub anchors the session so `/brain:switch` finds it immediately. Multiple `/brain:track` calls in the same session each contribute their ticket to the same stub — the session ↔ tickets relationship is **many-to-many**.
+
+**Skip** entirely if `project_slug` is null (no project, no log home).
+
+**Detect existing stub for this session** (could be the path Step 5/6 just referenced, or one created by an earlier `/brain:track` call in the same session):
+```bash
+EXISTING_STUB=$(grep -l "^claude_session_id: ${SESSION_ID}\$" "$BRAIN"/wiki/projects/*/sessions/*.md 2>/dev/null | head -1)
+```
+
+#### If an existing stub is found — append this ticket
+
+Use Edit to update the existing stub (do **not** create a second file):
+
+1. **Update frontmatter `tickets:`** — read the current array. If `<KEY>` is already present, no-op. Otherwise append: `tickets: [<KEY1>, <KEY2>]`. If the user added work via "no ticket" (project-tagged inbox note), don't touch the `tickets:` array — there's nothing to add.
+2. **Append a `## Tracked: <KEY>` section** under the existing body (after the original `## Started` block), with:
+   ```markdown
+   ## Tracked: <KEY>
+   <description>
+
+   **Ticket:** <KEY> — <ticket URL>
+   **Tracked at:** YYYY-MM-DD HH:MM
+   ```
+3. Don't rename the file or change `topic`/`time` — the original framing stays.
+
+#### If no existing stub — write a fresh one
+
+Path: `$BRAIN/<STUB_PATH>` (computed in Step 5). `mkdir -p` the `sessions/` dir if missing.
+
+```markdown
+---
+type: session
+date: YYYY-MM-DD
+time: HH:MM
+topic: <topic-slug>
+projects: [<slug>]
+status: in-progress
+tickets: [<KEY>]                # empty list [] if no-ticket path
+claude_session_id: <SESSION_ID or null>
+started_via: /brain:track
+---
+
+# Session: YYYY-MM-DD HH:MM — <topic-slug>
+
+## Started
+<description>
+
+**Project:** <slug>
+**Ticket:** <KEY> — <ticket URL>           (omit the whole line if no ticket)
+**Resume:** `claude --resume <SESSION_ID>` (omit if claude_session_id is null)
+
+_Stub created by /brain:track. /brain:compress at end of session will fill in outcome, decisions, files modified, follow-ups, and the raw session log._
+```
 
 ### Step 7: Update project state (only if a ticket exists)
 
@@ -311,8 +392,9 @@ TRACKED: <KEY or inbox path>
   Project: <slug or "—">
   Epic:    <epic key or "—">
   File:    raw/jira/<file>  or  raw/inbox/<file>
-  State:   wiki/projects/<slug>/_state.md updated   (if ticket)
-  JIRA:    <ticket URL>   (if ticket)
+  Session: wiki/projects/<slug>/sessions/<file>   (if project_slug; "—" otherwise)
+  State:   wiki/projects/<slug>/_state.md updated (if ticket)
+  JIRA:    <ticket URL>                           (if ticket)
 ```
 
 Nothing else. The user is back to working.
